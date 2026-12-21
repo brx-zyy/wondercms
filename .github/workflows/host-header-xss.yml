@@ -186,6 +186,104 @@ jobs:
           PY
           python "$RUNNER_TEMP/check_host_origin.py"
 
+      - name: Validate forwarded-host headers and Nginx reverse-proxy modes
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y nginx
+          sudo mkdir -p /etc/nginx/sites-enabled
+          sudo rm -f /etc/nginx/sites-enabled/default
+
+          # Mode A: conventional pass-through. The browser's attacker-owned hostname
+          # remains the HTTP Host and therefore also remains its origin.
+          sudo tee /etc/nginx/sites-enabled/wcms-pass.conf >/dev/null <<'NGINX'
+          server {
+              listen 127.0.0.1:8098;
+              server_name _;
+              location / {
+                  proxy_pass http://127.0.0.1:8097;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Forwarded-Host $http_x_forwarded_host;
+                  proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+              }
+          }
+          NGINX
+
+          # Mode B: a proxy configured with a fixed canonical upstream Host.
+          sudo tee /etc/nginx/sites-enabled/wcms-fixed.conf >/dev/null <<'NGINX'
+          server {
+              listen 127.0.0.1:8099;
+              server_name _;
+              location / {
+                  proxy_pass http://127.0.0.1:8097;
+                  proxy_set_header Host wondercms.test;
+                  proxy_set_header X-Forwarded-Host $http_x_forwarded_host;
+                  proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+              }
+          }
+          NGINX
+
+          sudo nginx -t
+          sudo systemctl restart nginx
+          for i in $(seq 1 30); do
+            if curl -sS http://127.0.0.1:8098/ -o /dev/null; then break; fi
+            sleep 0.2
+          done
+
+          # Spoofed forwarding headers must not override the Host-derived URL in this app.
+          curl -fsS \
+            -H 'Host: baseline.example' \
+            -H 'X-Forwarded-Host: forwarded-attacker.example' \
+            -H 'Forwarded: host=forwarded-rfc.example;proto=https' \
+            http://127.0.0.1:8097/ -o "$RUNNER_TEMP/forwarded-headers.html"
+          grep -Fq 'content="http://baseline.example/' "$RUNNER_TEMP/forwarded-headers.html"
+          ! grep -Fq 'forwarded-attacker.example' "$RUNNER_TEMP/forwarded-headers.html"
+          ! grep -Fq 'forwarded-rfc.example' "$RUNNER_TEMP/forwarded-headers.html"
+          echo "PASS: X-Forwarded-Host and Forwarded do not influence Wcms::url() directly."
+
+          # Through a pass-through proxy, the attacker hostname is reflected, but the
+          # browser remains on that attacker hostname. This is not same-origin XSS.
+          curl -fsS -H 'Host: attacker.test' \
+            -H 'X-Forwarded-Host: xss.example"><script>window.__wcms_xfh=1</script><x a="' \
+            http://127.0.0.1:8098/ -o "$RUNNER_TEMP/nginx-pass-through.html"
+          grep -Fq 'content="http://attacker.test/' "$RUNNER_TEMP/nginx-pass-through.html"
+          ! grep -Fq '__wcms_xfh' "$RUNNER_TEMP/nginx-pass-through.html"
+          echo "PASS: Nginx pass-through reflects only the syntactically valid Host, not the forged X-Forwarded-Host."
+
+          # With a fixed upstream Host, arbitrary client Host/XFH values cannot change
+          # the canonical hostname consumed by WonderCMS.
+          curl -fsS -H 'Host: attacker.test' \
+            -H 'X-Forwarded-Host: xss.example"><script>window.__wcms_xfh_fixed=1</script><x a="' \
+            -H 'Forwarded: host=evil.example' \
+            http://127.0.0.1:8099/ -o "$RUNNER_TEMP/nginx-fixed-host.html"
+          grep -Fq 'content="http://wondercms.test/' "$RUNNER_TEMP/nginx-fixed-host.html"
+          ! grep -FqE 'attacker\.test|xss\.example|evil\.example|__wcms_xfh_fixed' "$RUNNER_TEMP/nginx-fixed-host.html"
+          echo "PASS: Nginx fixed-Host mode prevents client-supplied host values from reaching Wcms::url()."
+
+      - name: Validate real-browser origin through Nginx pass-through proxy
+        run: |
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(args=["--host-resolver-rules=MAP attacker.test 127.0.0.1"])
+              page = browser.new_page()
+              response = page.goto("http://attacker.test:8098/", wait_until="domcontentloaded")
+              if response is None or response.status != 200:
+                  raise SystemExit("FAIL: browser could not reach WonderCMS through Nginx")
+              origin = page.evaluate("location.origin")
+              html = page.content()
+              print("Nginx browser URL:", page.url)
+              print("Nginx browser origin:", origin)
+              print("Canonical host reflected:", "http://attacker.test/" in html)
+              if origin != "http://attacker.test:8098":
+                  raise SystemExit("FAIL: browser origin unexpectedly changed")
+              if "__wcms_public_xss" in html:
+                  raise SystemExit("FAIL: normal navigation unexpectedly injected the forged marker")
+              print("PASS: Nginx pass-through keeps the attacker-owned origin; no same-origin payload was injected.")
+              browser.close()
+          PY
+
       - name: Save HTTP responses and server log as evidence
         if: always()
         uses: actions/upload-artifact@v4

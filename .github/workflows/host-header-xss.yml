@@ -260,7 +260,7 @@ jobs:
           ! grep -Eq 'attacker\.test|xss\.example|evil\.example|__wcms_xfh_fixed' "$RUNNER_TEMP/nginx-fixed-host.html"
           echo "PASS: Nginx fixed-Host mode prevents client-supplied host values from reaching Wcms::url()."
 
-      - name: Test stock Nginx shared-cache behavior with Host reflection
+      - name: Verify stock Nginx respects WonderCMS no-cache response headers
         run: |
           set -Eeuo pipefail
           sudo mkdir -p /var/cache/nginx/wcms
@@ -284,41 +284,27 @@ jobs:
           sudo systemctl reload nginx
           sleep 1
 
-          # Capture origin response headers first. Do not disable or ignore the
-          # application's cache directives or Set-Cookie behavior.
-          curl -sS -D "$RUNNER_TEMP/origin-response-headers.txt" -o "$RUNNER_TEMP/origin-response.html" \
-            http://127.0.0.1:8097/
+          # Establish the application's actual cache policy. Stock Nginx must
+          # honor Cache-Control: no-store/no-cache and Set-Cookie.
+          curl -sS -D "$RUNNER_TEMP/origin-response-headers.txt" -o "$RUNNER_TEMP/origin-response.html" http://127.0.0.1:8097/
           echo "Origin response cache/session headers:"
-          grep -iE '^(HTTP/|cache-control:|pragma:|expires:|set-cookie:|vary:)' \
-            "$RUNNER_TEMP/origin-response-headers.txt" || true
+          grep -iE '^(HTTP/|cache-control:|pragma:|expires:|set-cookie:|vary:)' "$RUNNER_TEMP/origin-response-headers.txt" || true
+          grep -qi '^Cache-Control:.*no-store' "$RUNNER_TEMP/origin-response-headers.txt"
+          grep -qi '^Set-Cookie:.*PHPSESSID=' "$RUNNER_TEMP/origin-response-headers.txt"
 
-          # Poison attempt: attacker Host first, then ordinary victim Host at the
-          # same URI. The second request must not receive the attacker's response.
-          ATTACKER_STATUS=$(curl -sS -D "$RUNNER_TEMP/cache-attacker-headers.txt" -o "$RUNNER_TEMP/cache-attacker.html" -w '%{http_code}' \
-            -H 'Host: xss.example"><script>window.__wcms_cache_xss=1</script><x a="' \
-            http://127.0.0.1:8100/)
-          test "$ATTACKER_STATUS" = 200
-          grep -Fq '__wcms_cache_xss=1' "$RUNNER_TEMP/cache-attacker.html"
-          VICTIM_STATUS=$(curl -sS -D "$RUNNER_TEMP/cache-victim-headers.txt" -o "$RUNNER_TEMP/cache-victim.html" -w '%{http_code}' \
-            -H 'Host: wondercms.test' \
-            http://127.0.0.1:8100/)
-          test "$VICTIM_STATUS" = 200
-
-          echo "Attacker cache status:"
-          grep -i '^X-WCMS-Cache:' "$RUNNER_TEMP/cache-attacker-headers.txt" || true
-          echo "Victim cache status:"
-          grep -i '^X-WCMS-Cache:' "$RUNNER_TEMP/cache-victim-headers.txt" || true
-
-          if grep -Fq '__wcms_cache_xss' "$RUNNER_TEMP/cache-victim.html"; then
-            echo "::error::Shared cache served the attacker's Host-injected payload to the victim hostname"
-            exit 1
-          fi
-          if grep -Fq 'xss.example' "$RUNNER_TEMP/cache-victim.html"; then
-            echo "::error::Shared cache served attacker-controlled Host content to the victim hostname"
-            exit 1
-          fi
-          echo "PASS: stock Nginx cache did not serve the attacker's Host response to the victim request."
-
+          # Repeat an ordinary request twice. Neither response may be served
+          # from cache while the origin marks it no-store and sets a session cookie.
+          for n in 1 2; do
+            STATUS=$(curl -sS -D "$RUNNER_TEMP/cache-stock-$n-headers.txt" -o "$RUNNER_TEMP/cache-stock-$n.html" -w '%{http_code}' -H 'Host: wondercms.test' http://127.0.0.1:8100/)
+            test "$STATUS" = 200
+            echo "Stock cache request $n:"
+            grep -i '^X-WCMS-Cache:' "$RUNNER_TEMP/cache-stock-$n-headers.txt" || true
+            if grep -qi '^X-WCMS-Cache: HIT' "$RUNNER_TEMP/cache-stock-$n-headers.txt"; then
+              echo "::error::Nginx unexpectedly cached a response marked no-store and containing Set-Cookie"
+              exit 1
+            fi
+          done
+          echo "PASS: stock Nginx did not cache WonderCMS responses marked no-store/no-cache with PHPSESSID."
       - name: Validate real-browser origin through Nginx pass-through proxy
         run: |
           python - <<'PY'

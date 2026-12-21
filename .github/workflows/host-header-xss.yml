@@ -257,7 +257,7 @@ jobs:
             -H 'Forwarded: host=evil.example' \
             http://127.0.0.1:8099/ -o "$RUNNER_TEMP/nginx-fixed-host.html"
           grep -Fq 'content="http://wondercms.test/' "$RUNNER_TEMP/nginx-fixed-host.html"
-          ! grep -FqE 'attacker\.test|xss\.example|evil\.example|__wcms_xfh_fixed' "$RUNNER_TEMP/nginx-fixed-host.html"
+          ! grep -Eq 'attacker\.test|xss\.example|evil\.example|__wcms_xfh_fixed' "$RUNNER_TEMP/nginx-fixed-host.html"
           echo "PASS: Nginx fixed-Host mode prevents client-supplied host values from reaching Wcms::url()."
 
       - name: Validate real-browser origin through Nginx pass-through proxy

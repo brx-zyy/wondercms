@@ -264,6 +264,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           sudo mkdir -p /var/cache/nginx/wcms
+          sudo chown -R www-data:www-data /var/cache/nginx/wcms
           sudo tee /etc/nginx/sites-enabled/wcms-cache.conf >/dev/null <<'NGINX'
           proxy_cache_path /var/cache/nginx/wcms levels=1:2 keys_zone=wcms_cache:10m max_size=20m inactive=2m;
           server {
@@ -293,12 +294,15 @@ jobs:
 
           # Poison attempt: attacker Host first, then ordinary victim Host at the
           # same URI. The second request must not receive the attacker's response.
-          curl -sS -D "$RUNNER_TEMP/cache-attacker-headers.txt" \
+          ATTACKER_STATUS=$(curl -sS -D "$RUNNER_TEMP/cache-attacker-headers.txt" -o "$RUNNER_TEMP/cache-attacker.html" -w '%{http_code}' \
             -H 'Host: xss.example"><script>window.__wcms_cache_xss=1</script><x a="' \
-            http://127.0.0.1:8100/ -o "$RUNNER_TEMP/cache-attacker.html"
-          curl -sS -D "$RUNNER_TEMP/cache-victim-headers.txt" \
+            http://127.0.0.1:8100/)
+          test "$ATTACKER_STATUS" = 200
+          grep -Fq '__wcms_cache_xss=1' "$RUNNER_TEMP/cache-attacker.html"
+          VICTIM_STATUS=$(curl -sS -D "$RUNNER_TEMP/cache-victim-headers.txt" -o "$RUNNER_TEMP/cache-victim.html" -w '%{http_code}' \
             -H 'Host: wondercms.test' \
-            http://127.0.0.1:8100/ -o "$RUNNER_TEMP/cache-victim.html"
+            http://127.0.0.1:8100/)
+          test "$VICTIM_STATUS" = 200
 
           echo "Attacker cache status:"
           grep -i '^X-WCMS-Cache:' "$RUNNER_TEMP/cache-attacker-headers.txt" || true

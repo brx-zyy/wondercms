@@ -159,6 +159,33 @@ jobs:
           PY
           python "$RUNNER_TEMP/check_browser.py"
 
+
+      - name: Test attacker-owned hostname through a real browser navigation
+        run: |
+          cat > "$RUNNER_TEMP/check_host_origin.py" <<'PY'
+          from playwright.sync_api import sync_playwright
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(args=["--host-resolver-rules=MAP attacker.test 127.0.0.1"])
+              page = browser.new_page()
+              response = page.goto("http://attacker.test:8097/", wait_until="domcontentloaded")
+              if response is None or response.status != 200:
+                  raise SystemExit("FAIL: attacker hostname did not reach the local WonderCMS instance")
+              reflected = page.locator('meta[name="description"]').get_attribute("content") or ""
+              source = page.content()
+              print("Browser URL:", page.url)
+              print("Browser origin:", page.evaluate("location.origin"))
+              print("Reflected canonical URL present:", "http://attacker.test:8097/" in source)
+              print("Injected-script marker present:", "__wcms_public_xss" in source)
+              if "__wcms_public_xss" in source:
+                  raise SystemExit("FAIL: ordinary browser navigation unexpectedly produced the crafted script marker")
+              if page.evaluate("location.origin") != "http://attacker.test:8097":
+                  raise SystemExit("FAIL: browser origin did not remain the attacker-owned hostname")
+              print("CONFIRMED: ordinary navigation supplies a syntactically valid hostname, not attacker-controlled HTML/JS.")
+              browser.close()
+          PY
+          python "$RUNNER_TEMP/check_host_origin.py"
+
       - name: Save HTTP responses and server log as evidence
         if: always()
         uses: actions/upload-artifact@v4

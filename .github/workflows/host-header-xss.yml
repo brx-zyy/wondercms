@@ -67,7 +67,7 @@ jobs:
           curl -sS -H 'Host: xss.example"><script>window.__wcms_public_xss=1</script><x a="' \
             http://127.0.0.1:8097/ -o "$RUNNER_TEMP/public-host-payload.html"
           grep -Fq '<script>window.__wcms_public_xss=1</script>' "$RUNNER_TEMP/public-host-payload.html"
-          echo "CONFIRMED: crafted Host value is reflected as executable script markup in the public HTML response."
+          echo "CONFIRMED: forged raw HTTP Host is reflected into public HTML. This is sink evidence, not proof a normal browser can send this value."
 
       - name: Authenticate and test admin JavaScript string breakout
         run: |
@@ -128,7 +128,7 @@ jobs:
             exit 1
           fi
           grep -Fq 'const rootURL = "http://xss.example";window.__wcms_admin_xss=1;//' "$RUNNER_TEMP/admin-host-payload.html"
-          echo "CONFIRMED: authenticated admin response contains the injected JavaScript statement."
+          echo "CONFIRMED: forged raw HTTP Host reaches the authenticated admin JavaScript string. This is sink evidence, not proof of attacker-controlled browser navigation."
 
       - name: Execute captured response bodies in Chromium
         run: |
@@ -271,7 +271,9 @@ jobs:
               server_name _;
               location / {
                   proxy_pass http://127.0.0.1:8097;
-                  proxy_set_header Host backend.invalid;
+                  proxy_http_version 1.1;
+                  proxy_set_header Host backend.invalid:8097;
+                  proxy_set_header Connection "";
               }
           }
           NGINX

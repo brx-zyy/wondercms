@@ -71,13 +71,45 @@ jobs:
 
       - name: Authenticate and test admin JavaScript string breakout
         run: |
+          set -Eeuo pipefail
           cd "$RUNNER_TEMP/wcms-site"
-          PASSWORD=$(grep -oP 'everything is: <b>\K[^<]+' "$RUNNER_TEMP/baseline.html" | head -n1)
-          test -n "$PASSWORD" || { echo "Could not extract first-install password"; exit 1; }
-          curl -sS -c "$RUNNER_TEMP/admin.cookies" -b "$RUNNER_TEMP/admin.cookies" \
-            -X POST --data-urlencode "password=$PASSWORD" \
-            'http://127.0.0.1:8097/?page=loginURL' -o "$RUNNER_TEMP/login-response.html"
-          curl -sS -c "$RUNNER_TEMP/admin.cookies" -b "$RUNNER_TEMP/admin.cookies" \
+
+          # Establish and preserve the anonymous PHP session before submitting credentials.
+          curl --fail --silent --show-error --cookie-jar "$RUNNER_TEMP/admin.cookies" \
+            http://127.0.0.1:8097/ -o "$RUNNER_TEMP/prelogin.html"
+          PASSWORD=$(grep -oP 'Your password for editing everything is: <b>\K[^<]+' "$RUNNER_TEMP/prelogin.html" | head -n1 || true)
+          if [ -z "$PASSWORD" ]; then
+            echo "::error::Could not extract first-install password from the rendered home page"
+            grep -niE 'password|editing everything' "$RUNNER_TEMP/prelogin.html" || true
+            exit 1
+          fi
+
+          LOGIN_STATUS=$(curl --silent --show-error --output "$RUNNER_TEMP/login-response.html" \
+            --dump-header "$RUNNER_TEMP/login-headers.txt" --write-out '%{http_code}' \
+            --cookie "$RUNNER_TEMP/admin.cookies" --cookie-jar "$RUNNER_TEMP/admin.cookies" \
+            --data-urlencode "password=$PASSWORD" \
+            'http://127.0.0.1:8097/?page=loginURL')
+          echo "Login HTTP status: $LOGIN_STATUS"
+          cat "$RUNNER_TEMP/login-headers.txt"
+          if [ "$LOGIN_STATUS" -lt 300 ] || [ "$LOGIN_STATUS" -ge 400 ]; then
+            echo "::error::Expected login redirect, received HTTP $LOGIN_STATUS"
+            cat "$RUNNER_TEMP/login-response.html"
+            exit 1
+          fi
+
+          # Follow the redirect with the regenerated authenticated session cookie.
+          curl --fail --silent --show-error --location \
+            --cookie "$RUNNER_TEMP/admin.cookies" --cookie-jar "$RUNNER_TEMP/admin.cookies" \
+            http://127.0.0.1:8097/ -o "$RUNNER_TEMP/admin-baseline.html"
+          if ! grep -Fq 'id="settingsModal"' "$RUNNER_TEMP/admin-baseline.html"; then
+            echo "::error::Login did not produce an authenticated admin page"
+            grep -niE 'login|password|settingsModal|error' "$RUNNER_TEMP/admin-baseline.html" | head -n 40 || true
+            exit 1
+          fi
+
+          # This deliberately forged Host is a server-side input test, not proof that browsers let sites set Host.
+          curl --silent --show-error --dump-header "$RUNNER_TEMP/admin-payload-headers.txt" \
+            --cookie "$RUNNER_TEMP/admin.cookies" --cookie-jar "$RUNNER_TEMP/admin.cookies" \
             -H 'Host: xss.example";window.__wcms_admin_xss=1;//' \
             http://127.0.0.1:8097/ -o "$RUNNER_TEMP/admin-host-payload.html"
           grep -Fq 'id="settingsModal"' "$RUNNER_TEMP/admin-host-payload.html"
@@ -122,7 +154,11 @@ jobs:
             ${{ runner.temp }}/baseline.html
             ${{ runner.temp }}/baseline-host.html
             ${{ runner.temp }}/public-host-payload.html
+            ${{ runner.temp }}/prelogin.html
             ${{ runner.temp }}/login-response.html
+            ${{ runner.temp }}/login-headers.txt
+            ${{ runner.temp }}/admin-baseline.html
+            ${{ runner.temp }}/admin-payload-headers.txt
             ${{ runner.temp }}/admin-host-payload.html
             ${{ runner.temp }}/wcms-server.log
           if-no-files-found: warn

@@ -72,7 +72,7 @@ jobs:
       - name: Authenticate and test admin JavaScript string breakout
         run: |
           cd "$RUNNER_TEMP/wcms-site"
-          PASSWORD=$(grep -oP 'everything is: <b>\\K[^<]+' "$RUNNER_TEMP/baseline.html" | head -n1)
+          PASSWORD=$(grep -oP 'everything is: <b>\K[^<]+' "$RUNNER_TEMP/baseline.html" | head -n1)
           test -n "$PASSWORD" || { echo "Could not extract first-install password"; exit 1; }
           curl -sS -c "$RUNNER_TEMP/admin.cookies" -b "$RUNNER_TEMP/admin.cookies" \
             -X POST --data-urlencode "password=$PASSWORD" \

@@ -260,6 +260,61 @@ jobs:
           ! grep -Eq 'attacker\.test|xss\.example|evil\.example|__wcms_xfh_fixed' "$RUNNER_TEMP/nginx-fixed-host.html"
           echo "PASS: Nginx fixed-Host mode prevents client-supplied host values from reaching Wcms::url()."
 
+      - name: Test stock Nginx shared-cache behavior with Host reflection
+        run: |
+          set -Eeuo pipefail
+          sudo mkdir -p /var/cache/nginx/wcms
+          sudo tee /etc/nginx/sites-enabled/wcms-cache.conf >/dev/null <<'NGINX'
+          proxy_cache_path /var/cache/nginx/wcms levels=1:2 keys_zone=wcms_cache:10m max_size=20m inactive=2m;
+          server {
+              listen 127.0.0.1:8100;
+              server_name _;
+              location / {
+                  proxy_pass http://127.0.0.1:8097;
+                  proxy_set_header Host $http_host;
+                  proxy_cache wcms_cache;
+                  proxy_cache_key "$scheme$proxy_host$request_uri";
+                  proxy_cache_valid 200 1m;
+                  add_header X-WCMS-Cache $upstream_cache_status always;
+              }
+          }
+          NGINX
+          sudo nginx -t
+          sudo systemctl reload nginx
+          sleep 1
+
+          # Capture origin response headers first. Do not disable or ignore the
+          # application's cache directives or Set-Cookie behavior.
+          curl -sS -D "$RUNNER_TEMP/origin-response-headers.txt" -o "$RUNNER_TEMP/origin-response.html" \
+            http://127.0.0.1:8097/
+          echo "Origin response cache/session headers:"
+          grep -iE '^(HTTP/|cache-control:|pragma:|expires:|set-cookie:|vary:)' \
+            "$RUNNER_TEMP/origin-response-headers.txt" || true
+
+          # Poison attempt: attacker Host first, then ordinary victim Host at the
+          # same URI. The second request must not receive the attacker's response.
+          curl -sS -D "$RUNNER_TEMP/cache-attacker-headers.txt" \
+            -H 'Host: xss.example"><script>window.__wcms_cache_xss=1</script><x a="' \
+            http://127.0.0.1:8100/ -o "$RUNNER_TEMP/cache-attacker.html"
+          curl -sS -D "$RUNNER_TEMP/cache-victim-headers.txt" \
+            -H 'Host: wondercms.test' \
+            http://127.0.0.1:8100/ -o "$RUNNER_TEMP/cache-victim.html"
+
+          echo "Attacker cache status:"
+          grep -i '^X-WCMS-Cache:' "$RUNNER_TEMP/cache-attacker-headers.txt" || true
+          echo "Victim cache status:"
+          grep -i '^X-WCMS-Cache:' "$RUNNER_TEMP/cache-victim-headers.txt" || true
+
+          if grep -Fq '__wcms_cache_xss' "$RUNNER_TEMP/cache-victim.html"; then
+            echo "::error::Shared cache served the attacker's Host-injected payload to the victim hostname"
+            exit 1
+          fi
+          if grep -Fq 'xss.example' "$RUNNER_TEMP/cache-victim.html"; then
+            echo "::error::Shared cache served attacker-controlled Host content to the victim hostname"
+            exit 1
+          fi
+          echo "PASS: stock Nginx cache did not serve the attacker's Host response to the victim request."
+
       - name: Validate real-browser origin through Nginx pass-through proxy
         run: |
           python - <<'PY'

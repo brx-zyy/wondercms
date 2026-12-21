@@ -260,6 +260,45 @@ jobs:
           ! grep -Eq 'attacker\.test|xss\.example|evil\.example|__wcms_xfh_fixed' "$RUNNER_TEMP/nginx-fixed-host.html"
           echo "PASS: Nginx fixed-Host mode prevents client-supplied host values from reaching Wcms::url()."
 
+      - name: Check generated login URL when reverse proxy and upstream Host disagree
+        run: |
+          set -Eeuo pipefail
+          # Deliberately misconfigure the proxy's upstream Host to a different
+          # authority. The browser visits victim.test, while PHP sees backend.invalid.
+          sudo tee /etc/nginx/sites-enabled/wcms-host-mismatch.conf >/dev/null <<'NGINX'
+          server {
+              listen 127.0.0.1:8101;
+              server_name _;
+              location / {
+                  proxy_pass http://127.0.0.1:8097;
+                  proxy_set_header Host backend.invalid;
+              }
+          }
+          NGINX
+          sudo nginx -t
+          sudo systemctl reload nginx
+          cat > "$RUNNER_TEMP/check_host_mismatch.py" <<'PY'
+          from playwright.sync_api import sync_playwright
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(args=["--host-resolver-rules=MAP victim.test 127.0.0.1"])
+              page = browser.new_page()
+              response = page.goto("http://victim.test:8101/", wait_until="domcontentloaded")
+              if response is None or response.status != 200:
+                  raise SystemExit("FAIL: browser could not reach WonderCMS through the mismatched proxy")
+              origin = page.evaluate("location.origin")
+              login = page.locator('a[href*="loginURL"]').first.get_attribute("href")
+              print("Victim-facing browser origin:", origin)
+              print("Generated login URL:", login)
+              if origin != "http://victim.test:8101":
+                  raise SystemExit("FAIL: browser did not remain on victim.test")
+              if not login or not login.startswith("http://backend.invalid/"):
+                  raise SystemExit("FAIL: expected PHP-generated login URL to use the upstream Host")
+              print("CONFIRMED: a proxy that overwrites Host with a different authority makes the generated login link leave the victim-facing origin.")
+              browser.close()
+          PY
+          python "$RUNNER_TEMP/check_host_mismatch.py"
+
       - name: Verify stock Nginx respects WonderCMS no-cache response headers
         run: |
           set -Eeuo pipefail
